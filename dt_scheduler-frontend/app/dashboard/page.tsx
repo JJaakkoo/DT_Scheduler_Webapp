@@ -46,7 +46,19 @@ export default function Dashboard() {
   const [flippedCards, setFlippedCards] = useState<Record<string, boolean>>({});
 
   useEffect(() => {
-    // 0. Extract Google OAuth provider token if available
+    // 0. Extract freshly forwarded Google provider_token synchronously before initial API fetches
+    if (typeof window !== 'undefined' && window.location.hash) {
+      const hashStr = window.location.hash.substring(1);
+      const params = new URLSearchParams(hashStr);
+      const pToken = params.get('provider_token');
+      if (pToken) {
+        localStorage.setItem("google_access_token", pToken);
+        // Clean up the URL securely without triggering a reload
+        window.history.replaceState(null, '', window.location.pathname + window.location.search);
+      }
+    }
+
+    // Extract Google OAuth provider token from Supabase session if available
     supabase.auth.getSession().then(({ data }: any) => {
       const loginTime = localStorage.getItem("nexus_login_time");
       const now = Date.now();
@@ -66,18 +78,6 @@ export default function Dashboard() {
 
       if (data?.session?.provider_token) {
         localStorage.setItem("google_access_token", data.session.provider_token);
-      }
-      
-      // Also check the URL hash for a freshly forwarded provider_token (from SSR callback)
-      if (typeof window !== 'undefined' && window.location.hash) {
-        const hashStr = window.location.hash.substring(1);
-        const params = new URLSearchParams(hashStr);
-        const pToken = params.get('provider_token');
-        if (pToken) {
-          localStorage.setItem("google_access_token", pToken);
-          // Clean up the URL securely without triggering a reload
-          window.history.replaceState(null, '', window.location.pathname + window.location.search);
-        }
       }
       if (data?.session?.user?.email) {
         setEmail(data.session.user.email);
@@ -149,14 +149,23 @@ export default function Dashboard() {
       
       // --- TOKEN LOGIC ENGINE ---
       if (data.sync_status === "TOKEN_REQUIRED" || data.sync_status === "TOKEN_EXPIRED") {
-        const client = (window as any).googleTokenClient;
+        if (data.sync_status === "TOKEN_EXPIRED") {
+          localStorage.removeItem("google_access_token");
+        }
+        const client = (window as unknown as { googleTokenClient?: { requestAccessToken: () => void } }).googleTokenClient;
         const currentRole = localStorage.getItem("nexus_role") || '';
-        if (client && STAFF_ROLES.includes(currentRole)) {
+        if (STAFF_ROLES.includes(currentRole)) {
            setAuthError("Schedule needs updating! Please link your Google account to sync the latest version from Jacky.");
-           client.requestAccessToken(); // Pops open the Google Window!
+           if (client) {
+             client.requestAccessToken(); // Pops open the Google Window!
+           }
         }
       } else if (data.sync_status === "EMAIL_NOT_FOUND") {
-        setError("Your Google login has expired, please log in again.");
+        setError("No schedule email (.xlsx) from Jacky was found in your linked Google inbox.");
+      } else if (data.sync_status === "PARSE_FAILED") {
+        setError("Found a new schedule email from Jacky, but the Excel attachment could not be parsed.");
+      } else if (data.sync_status === "SYNC_ERROR") {
+        setError("Unable to sync from email right now. Showing cached schedule.");
       }
 
       if (response.ok) {
@@ -305,32 +314,49 @@ export default function Dashboard() {
       });
       const data = await response.json();
 
-      if (!response.ok) {
-        throw new Error(data.error || "Failed to fetch schedule.");
-      }
-
       // --- TOKEN LOGIC ENGINE ---
+      const currentRole = role || localStorage.getItem("nexus_role") || '';
       if (data.sync_status === "TOKEN_REQUIRED" || data.sync_status === "TOKEN_EXPIRED") {
-        const client = (window as any).googleTokenClient;
-        if (client && STAFF_ROLES.includes(role || '')) {
+        if (data.sync_status === "TOKEN_EXPIRED") {
+          localStorage.removeItem("google_access_token");
+        }
+        const client = (window as unknown as { googleTokenClient?: { requestAccessToken: () => void } }).googleTokenClient;
+        if (STAFF_ROLES.includes(currentRole)) {
            setAuthError("Schedule needs updating! Please link your Google account to sync the latest version from Jacky.");
-           client.requestAccessToken(); // Pops open the Google Window!
+           if (client) {
+             client.requestAccessToken(); // Pops open the Google Window!
+           }
         }
       } else if (data.sync_status === "EMAIL_NOT_FOUND") {
-        setError("Your Google login has expired, please log in again.");
+        setError("No schedule email (.xlsx) from Jacky was found in your linked Google inbox.");
+      } else if (data.sync_status === "PARSE_FAILED") {
+        setError("Found a new schedule email from Jacky, but the Excel attachment could not be parsed.");
+      } else if (data.sync_status === "SYNC_ERROR") {
+        setError("Unable to sync from email right now. Showing cached schedule.");
+      }
+
+      if (!response.ok) {
+        if (data.sync_status !== "TOKEN_REQUIRED" && data.sync_status !== "TOKEN_EXPIRED") {
+          throw new Error(data.error || "Failed to fetch schedule.");
+        }
+        return;
       }
 
       if (query) {
         setShifts(data.shifts || []);
+      } else {
+        setMasterShifts(data.shifts || []);
       }
       setMetadata(data.metadata || null);
 
-      if (query && data.shifts && data.shifts.length === 0 && !data.error) {
+      if (query && data.shifts && data.shifts.length === 0 && !data.error && data.sync_status === "OK") {
         setError(`No shifts found for ${query} this period.`);
       }
 
-      // Refresh master list quietly in background so live status updates too
-      fetchMaster(); 
+      // Refresh master list quietly in background when search had a query and sync succeeded
+      if (query && data.sync_status === "OK") {
+        fetchMaster();
+      }
 
     } catch (err: any) {
       setError(err.message || "An unexpected error occurred.");
@@ -354,14 +380,14 @@ export default function Dashboard() {
 
   const formatFutureTime = (date: Date) => {
     const now = new Date();
-    const isToday = date.getDate() === now.getDate() && date.getMonth() === now.getMonth();
+    const isToday = date.getDate() === now.getDate() && date.getMonth() === now.getMonth() && date.getFullYear() === now.getFullYear();
     const timeStr = date.toLocaleTimeString('en-US', { hour: 'numeric', minute: '2-digit', timeZone: 'America/Edmonton' });
     
     if (isToday) return `Today at ${timeStr}`;
     
     const tomorrow = new Date();
     tomorrow.setDate(tomorrow.getDate() + 1);
-    const isTomorrow = date.getDate() === tomorrow.getDate() && date.getMonth() === tomorrow.getMonth();
+    const isTomorrow = date.getDate() === tomorrow.getDate() && date.getMonth() === tomorrow.getMonth() && date.getFullYear() === tomorrow.getFullYear();
     
     if (isTomorrow) return `Tomorrow at ${timeStr}`;
     return `${date.toLocaleDateString('en-US', { weekday: 'short', month: 'short', day: 'numeric' })} at ${timeStr}`;

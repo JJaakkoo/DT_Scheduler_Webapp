@@ -3,6 +3,7 @@ import sys
 import json
 import base64
 import io
+from collections import Counter
 from email.utils import parsedate_to_datetime
 from flask import Flask, jsonify, request, Response
 from icalendar import Calendar, Event
@@ -14,7 +15,9 @@ from supabase import create_client, Client
 from google.oauth2.credentials import Credentials
 from google_auth_oauthlib.flow import InstalledAppFlow
 from google.auth.transport.requests import Request
+from google.auth.exceptions import GoogleAuthError
 from googleapiclient.discovery import build
+from googleapiclient.errors import HttpError
 
 # VERCEL FIX: Add the current directory to the Python path
 current_dir = os.path.dirname(os.path.abspath(__file__))
@@ -45,56 +48,91 @@ def get_gmail_service(access_token):
     return build('gmail', 'v1', credentials=creds)
 
 
+def _find_xlsx_part(payload):
+    """Recursively searches Gmail MIME parts for an .xlsx attachment (case-insensitive)."""
+    if not payload:
+        return None, None, None
+
+    filename = payload.get('filename')
+    body = payload.get('body', {})
+    if filename and filename.lower().endswith('.xlsx'):
+        if 'attachmentId' in body:
+            return filename, body['attachmentId'], None
+        if 'data' in body:
+            return filename, None, body['data']
+
+    for part in payload.get('parts', []):
+        found_name, found_id, found_data = _find_xlsx_part(part)
+        if found_name and (found_id or found_data):
+            return found_name, found_id, found_data
+
+    return None, None, None
+
+
+def _extract_email_timestamp(msg):
+    """Extracts a guaranteed timezone-aware UTC/offset datetime from a Gmail message."""
+    email_date_str = None
+    for header in msg.get('payload', {}).get('headers', []):
+        if header.get('name', '').lower() == 'date':
+            email_date_str = header.get('value')
+            break
+
+    if email_date_str:
+        try:
+            dt = parsedate_to_datetime(email_date_str)
+            if dt.tzinfo is None:
+                dt = dt.replace(tzinfo=timezone.utc)
+            return dt
+        except Exception as e:
+            print(f"Warning: Could not parse email Date header '{email_date_str}': {e}")
+
+    internal_date_ms = msg.get('internalDate')
+    if internal_date_ms:
+        try:
+            return datetime.fromtimestamp(int(internal_date_ms) / 1000.0, tz=timezone.utc)
+        except Exception:
+            pass
+
+    return datetime.now(timezone.utc)
+
+
 def fetch_latest_schedule_email(service):
     """
-    Grabs the latest email with an attachment, strictly from Jacky's email to prevent spoofing.
+    Grabs the latest email with an .xlsx attachment, strictly from Jacky's email to prevent spoofing.
+    Re-raises Google auth/API errors so callers can distinguish expired tokens from missing emails.
     """
-    try:
-        # SECURITY PATCH: Hardcoded to ONLY accept emails from Jacky's known address.
-        query = 'from:dreamteahousejacky@gmail.com has:attachment filename:xlsx'
-        results = service.users().messages().list(userId='me', q=query, maxResults=1).execute()
-        messages = results.get('messages', [])
-        
-        if not messages:
-            return None, None, None
+    # SECURITY PATCH: Hardcoded to ONLY accept emails from Jacky's known address.
+    query = 'from:dreamteahousejacky@gmail.com has:attachment filename:xlsx'
+    results = service.users().messages().list(userId='me', q=query, maxResults=5).execute()
+    messages = results.get('messages', [])
 
-        msg_id = messages[0]['id']
+    if not messages:
+        return None, None, None
+
+    for message_ref in messages:
+        msg_id = message_ref['id']
         msg = service.users().messages().get(userId='me', id=msg_id).execute()
 
-        # 2. Extract the exact Date it was sent
-        email_date_str = None
-        for header in msg['payload']['headers']:
-            if header['name'] == 'Date':
-                email_date_str = header['value']
-                break
+        filename, attachment_id, inline_data = _find_xlsx_part(msg.get('payload', {}))
+        if not filename or (not attachment_id and not inline_data):
+            continue
 
-        # Convert the string to a timezone-aware datetime object
-        email_timestamp = parsedate_to_datetime(email_date_str) if email_date_str else datetime.now(timezone.utc)
+        email_timestamp = _extract_email_timestamp(msg)
 
-        # 3. Find and extract the Excel attachment ID
-        attachment_id = None
-        filename = "schedule.xlsx"
-        
-        for part in msg['payload'].get('parts', []):
-            if part.get('filename') and part['filename'].endswith('.xlsx'):
-                filename = part['filename']
-                if 'attachmentId' in part['body']:
-                    attachment_id = part['body']['attachmentId']
-                break
+        if attachment_id:
+            attachment = service.users().messages().attachments().get(
+                userId='me', messageId=msg_id, id=attachment_id
+            ).execute()
+            raw_b64 = attachment['data']
+        else:
+            raw_b64 = inline_data
 
-        if not attachment_id:
-            return None, None, None
-
-        # 4. Download the actual file bytes
-        attachment = service.users().messages().attachments().get(userId='me', messageId=msg_id, id=attachment_id).execute()
-        file_data = base64.urlsafe_b64decode(attachment['data'].encode('UTF-8'))
+        file_data = base64.urlsafe_b64decode(raw_b64.encode('UTF-8'))
         file_stream = io.BytesIO(file_data)
 
         return filename, file_stream, email_timestamp
-    
-    except Exception as e:
-        print(f"Error fetching email: {e}")
-        return None, None, None
+
+    return None, None, None
 
 
 def get_schedule_data(employee_name, force_sync=False, access_token=None, req_month=None, req_year=None):
@@ -161,41 +199,73 @@ def get_schedule_data(employee_name, force_sync=False, access_token=None, req_mo
                 print("SYNC BLOCKED: No Google access token provided by the client.")
                 sync_status = "TOKEN_REQUIRED"
             else:
+                filename, file_stream, email_date = None, None, None
+                gmail_fetch_ok = False
                 try:
                     print("SYNC AUTHORIZED: Access token provided. Checking inbox...")
                     gmail_service = get_gmail_service(access_token)
                     filename, file_stream, email_date = fetch_latest_schedule_email(gmail_service)
-                    
+                    gmail_fetch_ok = True
+                except HttpError as http_err:
+                    status_code = getattr(http_err.resp, 'status', None)
+                    print(f"SYNC FAILED: Gmail API HttpError (status={status_code}): {http_err}")
+                    if status_code in (401, 403):
+                        sync_status = "TOKEN_EXPIRED"
+                    else:
+                        sync_status = "SYNC_ERROR"
+                except GoogleAuthError as auth_err:
+                    print(f"SYNC FAILED: Google auth error: {auth_err}")
+                    sync_status = "TOKEN_EXPIRED"
+                except Exception as e:
+                    print(f"SYNC FAILED: Unexpected error contacting Gmail API: {e}")
+                    sync_status = "SYNC_ERROR"
+
+                if gmail_fetch_ok:
                     if not file_stream:
                         print("SYNC FAILED: Could not find schedule email from Jacky in this inbox.")
                         sync_status = "EMAIL_NOT_FOUND"
                     else:
-                        db_email_time = None
-                        if db_record and db_record.get('email_timestamp'):
-                            db_email_time = datetime.fromisoformat(db_record['email_timestamp'].replace('Z', '+00:00'))
+                        try:
+                            db_email_time = None
+                            if db_record and db_record.get('email_timestamp'):
+                                db_email_time = datetime.fromisoformat(db_record['email_timestamp'].replace('Z', '+00:00'))
+                                if db_email_time.tzinfo is None:
+                                    db_email_time = db_email_time.replace(tzinfo=timezone.utc)
 
-                        # COMPARE TIMESTAMPS
-                        if db_record and db_email_time and email_date <= db_email_time:
-                            print("GATEKEEPER: Email is stale (older or same). Ignoring attachment. Resetting TTL clock.")
-                            supabase.table('schedules').update({
-                                "last_synced_at": current_time.isoformat()
-                            }).eq('id', db_record['id']).execute()
-                            db_record['last_synced_at'] = current_time.isoformat()
-                        else:
-                            print("GATEKEEPER: Brand new email detected! Parsing Excel and updating database...")
-                            master_schedule_dict, start_date, end_date = process_full_schedule(file_stream, file_name=filename)
-                            
-                            if master_schedule_dict:
-                                first_shift_dt = None
-                                for emp, emp_shifts in master_schedule_dict.items():
-                                    if emp_shifts and len(emp_shifts) > 0:
-                                        first_shift_dt = datetime.strptime(emp_shifts[0]['start']['dateTime'], "%Y-%m-%dT%H:%M:%S")
-                                        break
-                                
-                                if first_shift_dt:
-                                    year = first_shift_dt.year
-                                    month = first_shift_dt.month
-                                    period = 1 if first_shift_dt.day <= 15 else 2
+                            # COMPARE TIMESTAMPS
+                            # - Strictly older email in this user's inbox: always ignore
+                            # - Same email timestamp: skip during routine TTL sync, but allow re-parse on explicit force_sync
+                            is_strictly_older = db_record and db_email_time and email_date < db_email_time
+                            is_same_email = db_record and db_email_time and email_date == db_email_time
+
+                            if is_strictly_older or (is_same_email and not force_sync):
+                                print("GATEKEEPER: Email is stale (older or same). Ignoring attachment. Resetting TTL clock.")
+                                supabase.table('schedules').update({
+                                    "last_synced_at": current_time.isoformat()
+                                }).eq('id', db_record['id']).execute()
+                                db_record['last_synced_at'] = current_time.isoformat()
+                            else:
+                                print(f"GATEKEEPER: Parsing Excel attachment '{filename}' (sent {email_date.isoformat()})...")
+                                master_schedule_dict, start_date, end_date = process_full_schedule(
+                                    file_stream, file_name=filename, email_date=email_date
+                                )
+
+                                period_counts = Counter()
+                                if master_schedule_dict:
+                                    for emp, emp_shifts in master_schedule_dict.items():
+                                        for shift in emp_shifts:
+                                            try:
+                                                dt = datetime.strptime(shift['start']['dateTime'], "%Y-%m-%dT%H:%M:%S")
+                                                period_counts[(dt.year, dt.month, 1 if dt.day <= 15 else 2)] += 1
+                                            except Exception:
+                                                continue
+
+                                if not period_counts:
+                                    print(f"SYNC FAILED: Found attachment '{filename}' but parsed 0 shifts.")
+                                    sync_status = "PARSE_FAILED"
+                                else:
+                                    year, month, period = period_counts.most_common(1)[0][0]
+                                    print(f"SYNC PARSED: Saving schedule for {year}-{month:02d} period {period}.")
 
                                     new_record_data = {
                                         "year": year,
@@ -212,12 +282,14 @@ def get_schedule_data(employee_name, force_sync=False, access_token=None, req_mo
                                     else:
                                         supabase.table('schedules').insert(new_record_data).execute()
 
-                                    db_record = new_record_data
                                     fresh_response = supabase.table('schedules').select('*').or_(filter_str).order('year', desc=True).order('month', desc=True).order('period', desc=True).execute()
                                     db_records = fresh_response.data
-                except Exception as e:
-                    print(f"SYNC FAILED: Token error or Gmail API rejected request: {e}")
-                    sync_status = "TOKEN_EXPIRED"
+                                    db_record = db_records[0] if len(db_records) > 0 else new_record_data
+                        except Exception as e:
+                            import traceback
+                            traceback.print_exc()
+                            print(f"SYNC FAILED: Error processing or saving schedule: {e}")
+                            sync_status = "SYNC_ERROR"
 
         # 4. RETURN THE DATA (Even if sync failed, we return the stale cache if we have it)
         if not db_records:

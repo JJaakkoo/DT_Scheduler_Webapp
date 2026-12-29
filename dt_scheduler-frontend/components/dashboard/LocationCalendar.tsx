@@ -55,12 +55,14 @@ export const LocationCalendar: React.FC<LocationCalendarProps> = ({ activeQuery,
         
         const masterRes = await fetch(`/api/schedule?name=MASTER&month=${month}&year=${year}`, { headers });
         const masterData = await masterRes.json();
-        if (masterRes.ok) setMasterShifts(masterData.shifts || []);
+        setMasterShifts(masterRes.ok ? (masterData.shifts || []) : []);
 
         if (activeQuery) {
           const searchRes = await fetch(`/api/schedule?name=${encodeURIComponent(activeQuery)}&month=${month}&year=${year}`, { headers });
           const searchData = await searchRes.json();
-          if (searchRes.ok) setSearchedShifts(searchData.shifts || []);
+          setSearchedShifts(searchRes.ok ? (searchData.shifts || []) : []);
+        } else {
+          setSearchedShifts([]);
         }
       } catch (e) {
         console.error("Failed to load historical schedule", e);
@@ -69,7 +71,7 @@ export const LocationCalendar: React.FC<LocationCalendarProps> = ({ activeQuery,
       }
     };
     fetchMonthData();
-  }, [currentMonth, activeQuery]);
+  }, [currentMonth, activeQuery, initialMasterShifts]);
 
   useEffect(() => {
     if (selectedDate && detailsRef.current) {
