@@ -135,7 +135,7 @@ def fetch_latest_schedule_email(service):
     return None, None, None
 
 
-def get_schedule_data(employee_name, force_sync=False, access_token=None, req_month=None, req_year=None):
+def get_schedule_data(employee_name, force_sync=False, access_token=None, req_month=None, req_year=None, skip_sync=False):
     """
     Core Logic: Implements the 24-hour TTL Cache and Crowd-Sourced Sync.
     Returns: (shifts_list, metadata_dict, sync_status, error_message)
@@ -186,6 +186,9 @@ def get_schedule_data(employee_name, force_sync=False, access_token=None, req_mo
         if is_historical:
             needs_sync = False
             print(f"HISTORICAL FETCH: Month {req_month}, Year {req_year}. Skipping Sync.")
+        elif skip_sync:
+            needs_sync = False
+            print(f"SKIP SYNC: Returning cached schedule for {employee_name}.")
         elif db_record and db_record.get('last_synced_at'):
             last_synced = datetime.fromisoformat(db_record['last_synced_at'].replace('Z', '+00:00'))
             if not force_sync and (current_time - last_synced) < timedelta(hours=24):
@@ -385,6 +388,7 @@ def get_schedule_json():
     """JSON ENDPOINT: Used by the React Dashboard to display the schedule visually."""
     employee_name = request.args.get('name')
     force_sync = request.args.get('force_sync', 'false').lower() == 'true'
+    skip_sync = request.args.get('skip_sync', 'false').lower() == 'true'
     req_month = request.args.get('month')
     req_year = request.args.get('year')
     access_token = get_token_from_header()
@@ -392,7 +396,9 @@ def get_schedule_json():
     if not employee_name:
         return jsonify({"error": "Name parameter is required"}), 400
 
-    shifts, metadata, sync_status, error = get_schedule_data(employee_name, force_sync, access_token, req_month, req_year)
+    shifts, metadata, sync_status, error = get_schedule_data(
+        employee_name, force_sync, access_token, req_month, req_year, skip_sync=skip_sync
+    )
     
     if error and not shifts:
         return jsonify({"error": error, "sync_status": sync_status}), 500

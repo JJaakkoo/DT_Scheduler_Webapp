@@ -137,35 +137,38 @@ export default function Dashboard() {
   }, [router, activeQuery]);
 
   // 1. SILENT BACKGROUND FETCH FOR LIVE STATUS
-  const fetchMaster = useCallback(async () => {
+  const fetchMaster = useCallback(async (skipSync = false) => {
     setIsMasterLoading(true);
     try {
       const token = localStorage.getItem("google_access_token");
       const headers: HeadersInit = {};
       if (token) headers['Authorization'] = `Bearer ${token}`;
 
-      const response = await fetch(`/api/schedule?name=MASTER`, { headers });
+      const url = skipSync ? `/api/schedule?name=MASTER&skip_sync=true` : `/api/schedule?name=MASTER`;
+      const response = await fetch(url, { headers });
       const data = await response.json();
       
-      // --- TOKEN LOGIC ENGINE ---
-      if (data.sync_status === "TOKEN_REQUIRED" || data.sync_status === "TOKEN_EXPIRED") {
-        if (data.sync_status === "TOKEN_EXPIRED") {
-          localStorage.removeItem("google_access_token");
+      // --- TOKEN LOGIC ENGINE (skip if caller already handled sync) ---
+      if (!skipSync) {
+        if (data.sync_status === "TOKEN_REQUIRED" || data.sync_status === "TOKEN_EXPIRED") {
+          if (data.sync_status === "TOKEN_EXPIRED") {
+            localStorage.removeItem("google_access_token");
+          }
+          const client = (window as unknown as { googleTokenClient?: { requestAccessToken: () => void } }).googleTokenClient;
+          const currentRole = localStorage.getItem("nexus_role") || '';
+          if (STAFF_ROLES.includes(currentRole)) {
+             setAuthError("Schedule needs updating! Please link your Google account to sync the latest version from Jacky.");
+             if (client) {
+               client.requestAccessToken(); // Pops open the Google Window!
+             }
+          }
+        } else if (data.sync_status === "EMAIL_NOT_FOUND") {
+          setError("No schedule email (.xlsx) from Jacky was found in your linked Google inbox.");
+        } else if (data.sync_status === "PARSE_FAILED") {
+          setError("Found a new schedule email from Jacky, but the Excel attachment could not be parsed.");
+        } else if (data.sync_status === "SYNC_ERROR") {
+          setError("Unable to sync from email right now. Showing cached schedule.");
         }
-        const client = (window as unknown as { googleTokenClient?: { requestAccessToken: () => void } }).googleTokenClient;
-        const currentRole = localStorage.getItem("nexus_role") || '';
-        if (STAFF_ROLES.includes(currentRole)) {
-           setAuthError("Schedule needs updating! Please link your Google account to sync the latest version from Jacky.");
-           if (client) {
-             client.requestAccessToken(); // Pops open the Google Window!
-           }
-        }
-      } else if (data.sync_status === "EMAIL_NOT_FOUND") {
-        setError("No schedule email (.xlsx) from Jacky was found in your linked Google inbox.");
-      } else if (data.sync_status === "PARSE_FAILED") {
-        setError("Found a new schedule email from Jacky, but the Excel attachment could not be parsed.");
-      } else if (data.sync_status === "SYNC_ERROR") {
-        setError("Unable to sync from email right now. Showing cached schedule.");
       }
 
       if (response.ok) {
@@ -336,6 +339,7 @@ export default function Dashboard() {
       }
 
       if (!response.ok) {
+        setIsMasterLoading(false);
         if (data.sync_status !== "TOKEN_REQUIRED" && data.sync_status !== "TOKEN_EXPIRED") {
           throw new Error(data.error || "Failed to fetch schedule.");
         }
@@ -346,6 +350,7 @@ export default function Dashboard() {
         setShifts(data.shifts || []);
       } else {
         setMasterShifts(data.shifts || []);
+        setIsMasterLoading(false);
       }
       setMetadata(data.metadata || null);
 
@@ -353,13 +358,15 @@ export default function Dashboard() {
         setError(`No shifts found for ${query} this period.`);
       }
 
-      // Refresh master list quietly in background when search had a query and sync succeeded
-      if (query && data.sync_status === "OK") {
-        fetchMaster();
+      // Always load cached master shifts for Live Store Status, ShiftTimeline, and Calendar
+      // (skip_sync=true avoids hitting Gmail twice or overwriting sync error banners)
+      if (query) {
+        fetchMaster(true);
       }
 
     } catch (err: any) {
       setError(err.message || "An unexpected error occurred.");
+      setIsMasterLoading(false);
     } finally {
       setIsLoading(false);
       setIsSyncing(false);
